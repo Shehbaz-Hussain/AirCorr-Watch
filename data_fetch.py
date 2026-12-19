@@ -387,7 +387,7 @@ def _fetch_open_meteo_all(city: str) -> Tuple[
     hist_start = (today - timedelta(days=30)).isoformat()
     hist_end = (today - timedelta(days=1)).isoformat()
     aq_start = (today - timedelta(days=30)).isoformat()
-    aq_end = (today + timedelta(days=6)).isoformat()
+    aq_end = today.isoformat()
 
     weather_vars = "temperature_2m,relative_humidity_2m,dew_point_2m,precipitation,wind_speed_10m,wind_gusts_10m"
     aq_vars = "pm10,pm2_5,sulphur_dioxide,nitrogen_dioxide,ozone"

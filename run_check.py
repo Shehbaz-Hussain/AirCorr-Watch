@@ -12,7 +12,15 @@ import risk_engine
 
 def main() -> None:
     city = sys.argv[1] if len(sys.argv) > 1 else config.DEFAULT_CITY
-    if os.path.exists(config.SAMPLE_DATA_PATH):
+    use_live = "--live" in sys.argv
+
+    if use_live:
+        bundle = data_fetch.get_city_data(
+            city,
+            use_cache_fallback=True,
+            )
+        print(f"Loaded live data for: {city}")
+    elif os.path.exists(config.SAMPLE_DATA_PATH):
         with open(config.SAMPLE_DATA_PATH, "r", encoding="utf-8") as f:
             bundle = json.load(f)
         print(f"Loaded offline sample: {config.SAMPLE_DATA_PATH}")
