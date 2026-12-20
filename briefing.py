@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import json
 import os
 import re
@@ -30,24 +31,80 @@ RESPONSE_SCHEMA = {
     "propertyOrdering": ["english", "urdu"],
 }
 
+
 SYSTEM_INSTRUCTIONS = """
 You are a technical maintenance-briefing assistant for industrial plant engineers.
 
-Produce a short, factual shift briefing in English and simple Urdu.
+Produce a concise, factual shift briefing in English and simple, technically accurate Urdu.
 
 STRICT RULES:
-1. Return exactly the JSON fields required by the response schema.
+
+1. Return exactly the JSON fields required by the response schema: english and urdu.
 2. Use only facts and numerical values present in the supplied analysis.
 3. Do not invent corrosion rates, measurements, ISO 9223 classifications,
    sensor readings, dates, thresholds, or maintenance recommendations.
-4. Do not describe screening scores as measured corrosion rates.
+4. Never describe screening scores or asset-priority scores as measured
+   corrosion rates or physical measurements.
 5. Always state that air-quality data is model-based and not station-validated.
 6. Always state that corrosion and coating results are screening estimates only.
-7. If data is missing or stale, explicitly communicate that limitation.
+7. If data is missing, incomplete, stale, or invalid, explicitly communicate
+   the relevant limitation.
 8. Keep both summaries concise and useful to a plant engineer.
 9. Do not spell out additional numerical values in words.
-10. Do not claim that an asset is safe unless the supplied analysis supports it.
+10. Never claim that an asset is safe based only on screening results.
+11. Never use "allowed", "permitted", "authorized", "approved", or equivalent
+    language to describe a weather-screening result.
+12. For coating:
+    - If configured checks fail, state that coating screening failed and
+      identify the supplied failure reason.
+    - Do not state that coating work is prohibited or unsafe.
+13. For welding:
+    - If configured checks pass, state only that welding passed the
+      configured weather-screening checks.
+    - Explicitly clarify that this does not authorize welding or establish
+      site safety.
+14. For asset inspection:
+    - Explain that priority scores are model-derived screening values.
+    - If inspect_now is true, describe the asset as flagged for inspection
+      according to the configured prioritization rules.
+    - Do not interpret the score as a measured corrosion rate or proof of damage.
+15. Never turn an asset-priority flag into an automatic maintenance decision.
+16. English and Urdu must communicate the same technical facts, limitations,
+    screening outcomes, and operational caveats.
+17. Do not omit important data-quality limitations supplied in the analysis.
+18. State that physical site verification and qualified human review are
+    required before operational decisions.
+
+19. When forecast data-quality metrics are available, report both
+    wet_hours_missing_aq and missing_pollutant_hours.
+
+20. Explain that wet hours without air-quality observations cannot be
+    treated as hours with confirmed pollutant exposure.
+
+21. Write natural, professional Urdu suitable for an industrial
+    plant operator. Do not merely transliterate English sentences.
+
+22. Explain technical terms in Urdu while retaining their original
+    identifiers in parentheses when useful.
+
+23. Preserve exact asset IDs, numerical values, thresholds, and
+    measurement units in both languages.
+
+24. Translate dew_margin<3C into a clear Urdu explanation:
+    the difference between air temperature and dew point is below
+    the configured 3°C threshold. Use the actual supplied values.
+
+25. Use standard scientific units consistently:
+    °C, km/h, µg/m³.
+
+26. Describe total_hours as the number of unique forecast records
+    (hourly observations), not as valid weather hours.
+
+27. Keep English and Urdu summaries factually equivalent.
+    Do not introduce additional facts or numbers in either language.
+
 """
+
 
 
 def _briefing_payload(analysis: dict[str, Any]) -> dict[str, Any]:
@@ -75,7 +132,35 @@ def _briefing_payload(analysis: dict[str, Any]) -> dict[str, Any]:
         "thresholds_used": analysis.get("thresholds_used"),
     }
 
+def briefing_matches_analysis(
+    saved_briefing: dict[str, Any],
+    analysis: dict[str, Any],
+) -> bool:
+    """Check whether a saved briefing matches the current analysis."""
 
+    try:
+        saved_payload = json.loads(saved_briefing["source_json"])
+        current_payload = _briefing_payload(analysis)
+
+        saved_normalized = json.dumps(
+            saved_payload,
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        )
+
+        current_normalized = json.dumps(
+            current_payload,
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        )
+
+        return saved_normalized == current_normalized
+
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+    
 def _normalise_number(value: str) -> Optional[Decimal]:
     """Convert a numeric token, including Unicode digits, to Decimal."""
 
@@ -211,10 +296,14 @@ def generate_briefing(
         + json.dumps(payload, ensure_ascii=False, default=str)
     )
 
+    
     client = genai.Client(api_key=key)
     last_error = "Generation failed."
 
-    for attempt in range(2):
+    max_attempts = 3
+    retry_delays = [2, 5]
+
+    for attempt in range(max_attempts):
         try:
             response = client.models.generate_content(
                 model=selected_model,
@@ -243,6 +332,7 @@ def generate_briefing(
                 }
 
             last_error = message
+
             prompt += (
                 "\n\nYour previous response failed validation: "
                 + message
@@ -251,11 +341,27 @@ def generate_briefing(
 
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
-            if attempt == 0:
-                prompt += (
-                    "\n\nThe previous generation failed. "
-                    "Try again and return valid JSON matching the schema."
+
+            error_text = str(exc).lower()
+            retryable = any(
+                marker in error_text
+                for marker in (
+                    "503",
+                    "429",
+                    "500",
+                    "502",
+                    "504",
+                    "unavailable",
+                    "resource_exhausted",
+                    "deadline_exceeded",
                 )
+            )
+
+            if not retryable:
+                break
+
+        if attempt < max_attempts - 1:
+            time.sleep(retry_delays[attempt])
 
     return {
         **_fallback_briefing(analysis),
@@ -264,6 +370,7 @@ def generate_briefing(
         "validation_passed": False,
         "error": last_error,
     }
+
 
 
 def init_briefing_store(db_path: Optional[str] = None) -> str:
@@ -340,13 +447,36 @@ def approve_briefing(
     briefing_id: int,
     approved_by: str = "",
     db_path: Optional[str] = None,
+    analysis: Optional[dict[str, Any]] = None,
 ) -> bool:
-    """Mark a draft as issued after explicit human approval."""
+    """Issue a draft only if it still matches the current analysis."""
+
+    if not approved_by.strip() or analysis is None:
+        return False
 
     path = init_briefing_store(db_path)
     issued_at = datetime.now(config.PKT).isoformat()
 
     with sqlite3.connect(path) as conn:
+        conn.row_factory = sqlite3.Row
+
+        row = conn.execute(
+            """
+            SELECT source_json, status
+            FROM briefings
+            WHERE id = ?
+            """,
+            (briefing_id,),
+        ).fetchone()
+
+        if row is None or row["status"] != "draft":
+            return False
+
+        saved_briefing = {"source_json": row["source_json"]}
+
+        if not briefing_matches_analysis(saved_briefing, analysis):
+            return False
+
         cursor = conn.execute(
             """
             UPDATE briefings
@@ -357,6 +487,7 @@ def approve_briefing(
             """,
             (issued_at, approved_by.strip(), briefing_id),
         )
+
         return cursor.rowcount == 1
 
 

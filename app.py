@@ -110,20 +110,30 @@ def display_windows(windows: list[dict[str, Any]], title: str) -> None:
 
 
 def display_reasons(reasons: Any, title: str) -> None:
-    with st.expander(title):
+    with st.expander(title, expanded=True):
         if not reasons:
             st.write("No failure reasons recorded.")
+            return
+
+        if isinstance(reasons, list):
+            for item in reasons:
+                if isinstance(item, dict):
+                    reason = item.get("reason", "Unknown reason")
+                    hours = item.get("hours", "N/A")
+                    st.write(f"- **{reason}**: {hours} hours")
+                else:
+                    st.write(f"- {item}")
+
         elif isinstance(reasons, dict):
             for key, value in reasons.items():
                 st.write(f"**{key.replace('_', ' ').title()}:**")
+
                 if isinstance(value, list):
                     for item in value:
                         st.write(f"- {item}")
                 else:
                     st.write(value)
-        elif isinstance(reasons, list):
-            for item in reasons:
-                st.write(f"- {item}")
+
         else:
             st.write(reasons)
 
@@ -417,44 +427,6 @@ st.caption(
 )
 
 
-st.divider()
-st.markdown("### Corrosivity screening estimates")
-
-history = analysis.get("corrosivity_history") or {}
-forecast = analysis.get("corrosivity_forecast") or {}
-
-screen_col1, screen_col2 = st.columns(2)
-
-with screen_col1:
-    st.markdown("**Historical screening — 30 days**")
-    st.metric(
-        "Screening category",
-        history.get("screening_class", "Unavailable"),
-    )
-    st.metric(
-        "Screening score",
-        history.get("screening_score", "N/A"),
-    )
-    st.caption(history.get("note", "Screening estimate only."))
-
-with screen_col2:
-    st.markdown("**Forecast screening — 7 days**")
-    st.metric(
-        "Screening category",
-        forecast.get("screening_class", "Unavailable"),
-    )
-    st.metric(
-        "Screening score",
-        forecast.get("screening_score", "N/A"),
-    )
-    st.caption(forecast.get("note", "Screening estimate only."))
-
-st.caption(
-    "These are preliminary screening estimates, not ISO 9223 classifications "
-    "or certified corrosion measurements."
-)
-
-
 # ---------------------------------------------------------
 # Forecast environmental chart
 # ---------------------------------------------------------
@@ -467,6 +439,23 @@ forecast_records = (
     or []
 )
 
+# Explicitly identify forecasts recovered from older SQLite snapshots.
+if data_bundle.get("forecast_is_stale"):
+    forecast_timestamp = data_bundle.get(
+        "forecast_snapshot_timestamp"
+    )
+
+    st.warning(
+        "STALE FORECAST — The live forecast feed failed. "
+        "The chart and forecast screening use previously "
+        "retrieved forecast data, not current live data."
+    )
+
+    if forecast_timestamp:
+        st.caption(
+            f"Original forecast retrieval timestamp: "
+            f"{forecast_timestamp}"
+        )
 forecast_df = safe_dataframe(forecast_records)
 
 if not forecast_df.empty and "ts" in forecast_df.columns:
@@ -778,6 +767,19 @@ if st.button("Generate English and Urdu briefing", type="primary"):
                 model=model_name,
             )
 
+            if generated.get("source") == "fallback":
+                st.error(
+                    "Gemini generation failed or its response failed validation."
+                )
+                st.write(
+                    "Diagnostic:",
+                    generated.get("error", "No error details returned."),
+                )
+            else:
+                st.success(
+                    "Gemini generated the briefing and it passed validation."
+                )
+
             briefing_id = briefing.save_draft(
                 analysis,
                 generated,
@@ -786,6 +788,7 @@ if st.button("Generate English and Urdu briefing", type="primary"):
 
             st.session_state["latest_briefing_id"] = briefing_id
             st.success(f"Briefing saved as draft (ID: {briefing_id}).")
+
 
         except Exception as exc:
             st.error(f"Briefing generation or saving failed: {exc}")
@@ -801,6 +804,11 @@ latest_briefing = briefing.get_latest_briefing(
 )
 
 if latest_briefing:
+    briefing_is_current = briefing.briefing_matches_analysis(
+        latest_briefing,
+        analysis,
+    )
+
     st.markdown("#### Latest saved briefing")
 
     st.caption(
@@ -808,6 +816,18 @@ if latest_briefing:
         f"Status: {latest_briefing.get('status')} | "
         f"Source: {latest_briefing.get('source')}"
     )
+
+    if not briefing_is_current:
+        st.warning(
+            "OUTDATED BRIEFING — This briefing was generated from a "
+            "different analysis snapshot. It is shown for historical "
+            "reference only. Generate a new briefing before approval "
+            "or operational use."
+        )
+    else:
+        st.success(
+            "This briefing matches the current analysis snapshot."
+        )
 
     english_col, urdu_col = st.columns(2)
 
@@ -825,47 +845,57 @@ if latest_briefing:
         )
 
     if latest_briefing.get("status") == "draft":
-        st.warning(
-            "This briefing is a draft. It has not been approved or issued."
-        )
+        if briefing_is_current:
+            st.warning(
+                "This briefing is a draft. It has not been approved or issued."
+            )
 
-        approver = st.text_input(
-            "Manager name / approver",
-            key="briefing_approver",
-        )
+            approver = st.text_input(
+                "Manager name / approver",
+                key="briefing_approver",
+            )
 
-        approval_confirmed = st.checkbox(
-            "I have reviewed this briefing and approve issuing it.",
-            key="briefing_approval_confirmation",
-        )
+            approval_confirmed = st.checkbox(
+                "I have reviewed this briefing and approve issuing it.",
+                key="briefing_approval_confirmation",
+            )
 
-        if st.button(
-            "Approve and issue briefing",
-            disabled=not (approver.strip() and approval_confirmed),
-        ):
-            try:
-                approved = briefing.approve_briefing(
-                    int(latest_briefing["id"]),
-                    approved_by=approver.strip(),
-                    db_path=DB_PATH,
-                )
-
-                if approved:
-                    st.success("Briefing approved and issued.")
-                    st.rerun()
-                else:
-                    st.error(
-                        "Approval was not applied. "
-                        "The briefing may already be issued."
+            if st.button(
+                "Approve and issue briefing",
+                disabled=not (approver.strip() and approval_confirmed),
+            ):
+                try:
+                    approved = briefing.approve_briefing(
+                        int(latest_briefing["id"]),
+                        approved_by=approver.strip(),
+                        db_path=DB_PATH,
+                        analysis=analysis,
                     )
-            except Exception as exc:
-                st.error(f"Approval failed: {exc}")
+
+                    if approved:
+                        st.success("Briefing approved and issued.")
+                        st.rerun()
+                    else:
+                        st.error(
+                            "Approval was not applied. The briefing may "
+                            "already be issued or no longer match the current analysis."
+                        )
+
+                except Exception as exc:
+                    st.error(f"Approval failed: {exc}")
+
+        else:
+            st.info(
+                "Approval is disabled because this draft does not match "
+                "the current analysis. Generate a new briefing."
+            )
 
     elif latest_briefing.get("status") == "issued":
         st.success(
             f"Approved by: "
             f"{latest_briefing.get('approved_by') or 'Not recorded'}"
         )
+
         st.caption(
             f"Issued at: "
             f"{format_timestamp(latest_briefing.get('issued_at'))}"

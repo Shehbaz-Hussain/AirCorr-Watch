@@ -370,6 +370,66 @@ def load_latest_snapshot(city: str, db_path: Optional[str] = None) -> Optional[D
     data.setdefault("snapshot_timestamp", fetched_at)
     return data
 
+def load_latest_forecast_snapshot(
+    city: str,
+    db_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Find the newest snapshot containing a successfully fetched live forecast."""
+    path = init_db(db_path)
+
+    with closing(sqlite3.connect(path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT fetched_at, payload_json
+            FROM snapshots
+            WHERE city = ?
+            ORDER BY fetched_at DESC
+            """,
+            (city,),
+        ).fetchall()
+
+    for fetched_at, payload_json in rows:
+        try:
+            data = json.loads(payload_json)
+        except (TypeError, ValueError):
+            continue
+
+        if not isinstance(data, dict):
+            continue
+
+        source_status = data.get("source_status") or {}
+        forecast_records = data.get("forecast_records") or []
+
+        # Only recover forecasts that were originally retrieved live.
+        if source_status.get("forecast") != "ok":
+            continue
+
+        if not isinstance(forecast_records, list) or not forecast_records:
+            continue
+
+        valid_records = [
+            record
+            for record in forecast_records
+            if isinstance(record, dict)
+            and record.get("ts")
+            and any(
+                record.get(key) is not None
+                for key in ("T", "RH", "dew", "precip", "wind", "gust")
+            )
+        ]
+
+        if not valid_records:
+            continue
+
+        data["forecast_records"] = valid_records
+        data.setdefault("fetched_at", fetched_at)
+        data.setdefault("snapshot_timestamp", fetched_at)
+
+        return data
+
+    return None
+
+
 
 def _fetch_open_meteo_all(city: str) -> Tuple[
     Dict[str, Dict[str, Optional[float]]],
@@ -454,35 +514,102 @@ def _fetch_open_meteo_all(city: str) -> Tuple[
     return history_map, forecast_map, aq_map, source_status, errors
 
 
+
 def get_city_data(
     city: str,
     use_cache_fallback: bool = True,
     db_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Fetch live Open-Meteo data for a city, with SQLite fallback on failure."""
+    """Fetch live data and recover missing forecast data from SQLite when possible."""
     if city not in config.CITIES:
-        raise ValueError(f"Unknown city: {city!r}. Expected one of {list(config.CITIES.keys())}.")
+        raise ValueError(
+            f"Unknown city: {city!r}. "
+            f"Expected one of {list(config.CITIES.keys())}."
+        )
 
     city_cfg = config.CITIES[city]
     coords = {"lat": city_cfg["lat"], "lon": city_cfg["lon"]}
     now_str = _format_now_pkt()
 
-    history_map, forecast_map, aq_map, source_status, errors = _fetch_open_meteo_all(city)
+    history_map, forecast_map, aq_map, source_status, errors = (
+        _fetch_open_meteo_all(city)
+    )
+
     waqi_info = fetch_waqi_optional(city)
-    history_records, forecast_records, combined_records = _build_records_from_maps(
-        history_map, forecast_map, aq_map
+
+    forecast_is_stale = False
+    forecast_snapshot_timestamp = None
+
+    # Recover an older live forecast if the current forecast request failed.
+    if use_cache_fallback and source_status.get("forecast") != "ok":
+        cached_forecast = load_latest_forecast_snapshot(
+            city,
+            db_path=db_path,
+        )
+
+        if cached_forecast:
+            recovered_map = {}
+
+            for record in cached_forecast.get("forecast_records", []):
+                ts = record.get("ts")
+
+                if not ts:
+                    continue
+
+                recovered_map[ts] = {
+                    key: record.get(key)
+                    for key in (
+                        "T", "RH", "dew", "precip", "wind", "gust"
+                    )
+                }
+
+            if recovered_map:
+                forecast_map = recovered_map
+                forecast_is_stale = True
+                forecast_snapshot_timestamp = (
+                    cached_forecast.get("snapshot_timestamp")
+                    or cached_forecast.get("fetched_at")
+                )
+
+                source_status["forecast"] = "stale_cache"
+
+    # Rebuild all records using fresh history/AQ and available forecast data.
+    history_records, forecast_records, combined_records = (
+        _build_records_from_maps(
+            history_map,
+            forecast_map,
+            aq_map,
+        )
     )
 
     if combined_records:
+        is_stale = bool(errors) or forecast_is_stale
+
+        stale_messages = []
+
+        if errors:
+            stale_messages.append(
+                f"some feeds failed ({len(errors)})"
+            )
+
+        if forecast_is_stale:
+            stale_messages.append(
+                "forecast recovered from an older snapshot"
+            )
+
         bundle: Dict[str, Any] = {
             "city": city,
             "coordinates": coords,
             "fetched_at": now_str,
             "snapshot_timestamp": now_str,
-            "is_stale": bool(errors),
+            "is_stale": is_stale,
+            "forecast_is_stale": forecast_is_stale,
+            "forecast_snapshot_timestamp": forecast_snapshot_timestamp,
             "stale_banner": (
-                f"PARTIAL DATA — some feeds failed ({len(errors)}); showing available live records."
-                if errors
+                "PARTIAL DATA — "
+                + "; ".join(stale_messages)
+                + ". Recovered forecast data is not current."
+                if is_stale
                 else None
             ),
             "source_status": source_status,
@@ -492,16 +619,20 @@ def get_city_data(
             "forecast_records": forecast_records,
             "combined_records": combined_records,
         }
+
         save_snapshot(city, bundle, db_path=db_path)
         return bundle
 
+    # If all live sources failed, use the latest available complete snapshot.
     if use_cache_fallback:
         cached = load_latest_snapshot(city, db_path=db_path)
+
         if cached:
             cached["is_stale"] = True
             cached["fetch_errors"] = errors
             cached["stale_banner"] = (
-                f"STALE CACHE — live fetch failed; showing snapshot from {cached.get('snapshot_timestamp')}."
+                "STALE CACHE — live fetch failed; "
+                f"showing snapshot from {cached.get('snapshot_timestamp')}."
             )
             return cached
 
@@ -511,7 +642,11 @@ def get_city_data(
         "fetched_at": now_str,
         "snapshot_timestamp": None,
         "is_stale": True,
-        "stale_banner": f"NO DATA — live fetch failed and no cached snapshot exists for {city}.",
+        "forecast_is_stale": False,
+        "forecast_snapshot_timestamp": None,
+        "stale_banner": (
+            f"NO DATA — live fetch failed and no cached snapshot exists for {city}."
+        ),
         "source_status": source_status,
         "fetch_errors": errors,
         "waqi": waqi_info,
