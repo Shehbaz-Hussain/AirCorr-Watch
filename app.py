@@ -8,6 +8,9 @@ Gemini only summarizes the supplied analysis.
 from __future__ import annotations
 
 import os
+import html
+import re
+
 from datetime import date, timedelta
 from typing import Any
 
@@ -36,10 +39,46 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .block-container {padding-top: 1.5rem; padding-bottom: 2rem;}
-    .main-title {font-size: 2.2rem; font-weight: 750;}
-    .subtitle {color: #8b949e; font-size: 1rem;}
-    .section-title {font-size: 1.25rem; font-weight: 650;}
+    .block-container {
+        padding-top: 1.5rem;
+        padding-bottom: 2rem;
+    }
+
+    .main-title {
+        font-size: 2.2rem;
+        font-weight: 750;
+    }
+
+    .subtitle {
+        color: #8b949e;
+        font-size: 1rem;
+    }
+
+    .section-title {
+        font-size: 1.25rem;
+        font-weight: 650;
+    }
+
+    .urdu-content {
+        direction: rtl;
+        text-align: right;
+        unicode-bidi: isolate;
+        font-family: "Noto Naskh Arabic", "Noto Nastaliq Urdu",
+                     "Segoe UI", sans-serif;
+        font-size: 19px;
+        font-weight: 600;
+        line-height: 2.0;
+        color: var(--text-color, #F3F4F6);
+        padding: 14px;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+    }
+
+    .urdu-content bdi {
+        direction: ltr;
+        unicode-bidi: isolate;
+        display: inline;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -84,6 +123,35 @@ def format_timestamp(value: Any) -> str:
         return "Not available"
     return str(value).replace("T", " ")
 
+# ---------------------------------------------------------
+# Urdu text formatting and mixed-direction text handling
+# ---------------------------------------------------------
+
+_LTR_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?)?"
+    r"|µg/m³|km/h|°C|mm|%"
+    r"|[A-Za-z][A-Za-z0-9]*(?:[._/-][A-Za-z0-9]+|_[A-Za-z0-9]+)*"
+    r"|[+-]?\d+(?:\.\d+)?"
+    r")(?![A-Za-z0-9])"
+)
+
+
+def format_urdu_html(value: Any) -> str:
+    """
+    Escape generated text and isolate English terms, numbers,
+    identifiers, and measurement units in left-to-right order.
+    """
+
+    safe_text = html.escape(str(value or ""))
+
+    return _LTR_PATTERN.sub(
+        lambda match: (
+            f'<bdi dir="ltr">{match.group(0)}</bdi>'
+        ),
+        safe_text,
+    )
+
 
 def display_windows(windows: list[dict[str, Any]], title: str) -> None:
     st.markdown(f"**{title}**")
@@ -104,7 +172,7 @@ def display_windows(windows: list[dict[str, Any]], title: str) -> None:
 
     st.dataframe(
         pd.DataFrame(rows),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -161,7 +229,7 @@ selected_city = st.sidebar.selectbox(
     else 0,
 )
 
-if st.sidebar.button("Refresh live data", use_container_width=True):
+if st.sidebar.button("Refresh live data", width="stretch"):
     st.cache_data.clear()
     st.rerun()
 
@@ -553,7 +621,7 @@ else:
 
         st.dataframe(
             ledger_df[visible_columns],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -837,9 +905,10 @@ if latest_briefing:
 
     with urdu_col:
         st.markdown("**اردو**")
+
         st.markdown(
-            f'<div dir="rtl" style="text-align:right;">'
-            f'{latest_briefing.get("urdu", "")}'
+            f'<div class="urdu-content" dir="rtl">'
+            f'{format_urdu_html(latest_briefing.get("urdu", ""))}'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -930,14 +999,16 @@ st.markdown(
     """
 )
 
+urdu_limitations = (
+    "ہوا کے معیار کا ڈیٹا کمپیوٹر ماڈل پر مبنی ہے، "
+    "مقامی سینسر سے حاصل نہیں کیا گیا۔\n"
+    "زنگ لگنے اور کوٹنگ کے اسکور صرف ابتدائی تخمینے ہیں۔"
+)
+
 st.markdown(
-    """
-    <div dir="rtl" style="text-align:right; padding:12px;
-    border:1px solid #777; border-radius:8px;">
-    ہوا کے معیار کا ڈیٹا کمپیوٹر ماڈل پر مبنی ہے، مقامی سینسر سے حاصل نہیں کیا گیا۔
-    زنگ لگنے اور کوٹنگ کے اسکور صرف ابتدائی تخمینے ہیں۔
-    </div>
-    """,
+    f'<div class="urdu-content" dir="rtl">'
+    f'{format_urdu_html(urdu_limitations)}'
+    f'</div>',
     unsafe_allow_html=True,
 )
 
