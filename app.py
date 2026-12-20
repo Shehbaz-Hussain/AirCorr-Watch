@@ -59,17 +59,26 @@ st.markdown(
         font-weight: 650;
     }
 
-    .urdu-content {
+        .urdu-content {
         direction: rtl;
         text-align: right;
         unicode-bidi: isolate;
-        font-family: "Noto Naskh Arabic", "Noto Nastaliq Urdu",
+
+        font-family: "Noto Naskh Arabic",
+                     "Noto Nastaliq Urdu",
                      "Segoe UI", sans-serif;
-        font-size: 19px;
+
+        font-size: 20px;
         font-weight: 600;
         line-height: 2.0;
-        color: var(--text-color, #F3F4F6);
-        padding: 14px;
+
+        color: #1F2937 !important;
+        background-color: #F8FAFC;
+
+        padding: 16px;
+        border: 1px solid #CBD5E1;
+        border-radius: 10px;
+
         overflow-wrap: anywhere;
         white-space: pre-wrap;
     }
@@ -78,6 +87,7 @@ st.markdown(
         direction: ltr;
         unicode-bidi: isolate;
         display: inline;
+        color: #111827;
     }
     </style>
     """,
@@ -137,20 +147,38 @@ _LTR_PATTERN = re.compile(
 )
 
 
+
+
 def format_urdu_html(value: Any) -> str:
     """
-    Escape generated text and isolate English terms, numbers,
-    identifiers, and measurement units in left-to-right order.
+    Safely format Urdu RTL text while preserving English LTR terms,
+    numbers, identifiers, comparison operators, and measurement units.
     """
 
-    safe_text = html.escape(str(value or ""))
+    raw_text = str(value or "")
+    formatted_parts = []
+    last_position = 0
 
-    return _LTR_PATTERN.sub(
-        lambda match: (
-            f'<bdi dir="ltr">{match.group(0)}</bdi>'
-        ),
-        safe_text,
-    )
+    # Find LTR terms in the original text BEFORE HTML escaping.
+    for match in _LTR_PATTERN.finditer(raw_text):
+        # Escape ordinary Urdu text before the match.
+        formatted_parts.append(
+            html.escape(raw_text[last_position:match.start()])
+        )
+
+        # Escape the matched LTR text inside its directional container.
+        formatted_parts.append(
+            f'<bdi dir="ltr">{html.escape(match.group(0))}</bdi>'
+        )
+
+        last_position = match.end()
+
+    # Escape and append the remaining text.
+    formatted_parts.append(html.escape(raw_text[last_position:]))
+
+    return "".join(formatted_parts)
+
+
 
 
 def display_windows(windows: list[dict[str, Any]], title: str) -> None:
@@ -906,9 +934,11 @@ if latest_briefing:
     with urdu_col:
         st.markdown("**اردو**")
 
+        urdu_text = latest_briefing.get("urdu", "")
+
         st.markdown(
             f'<div class="urdu-content" dir="rtl">'
-            f'{format_urdu_html(latest_briefing.get("urdu", ""))}'
+            f'{format_urdu_html(urdu_text)}'
             f'</div>',
             unsafe_allow_html=True,
         )
